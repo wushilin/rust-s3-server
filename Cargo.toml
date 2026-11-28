@@ -1,6 +1,6 @@
 [package]
 name = "rust-s3-server"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 
 [dependencies]
@@ -25,7 +25,7 @@ serde_yaml  = "0.9"
 # Metadata databases (IAM, indexes, …): redb, pure Rust, behind storage::kv.
 # `rusts3-migrate` (migrate/) converts the RocksDB databases of <= 0.8 and
 # must use the same redb version as this crate.
-redb        = "3.1"
+redb        = "5"
 prost       = "0.14"
 
 # Hashing / auth

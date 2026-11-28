@@ -4,8 +4,7 @@
 //! asserts that a real client's model of it (version ids, delete markers,
 //! tag sets, listings) comes out right, and that two linked sites agree.
 //!
-//! Needs a built `rusts3` (`target/release` or `target/debug`, or
-//! `RUSTS3_BIN`).
+//! Uses the server built by Cargo, or `RUSTS3_BIN` when explicitly set.
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -14,9 +13,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{BucketVersioningStatus, Delete, ObjectIdentifier, Tag, Tagging, TaggingDirective, VersioningConfiguration};
 use aws_sdk_s3::Client;
+use futures::{stream, StreamExt};
 
 const AK: &str = "sdkkey";
 const SK: &str = "sdksecret";
@@ -25,35 +26,20 @@ fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port()
 }
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-/// `RUSTS3_BIN` if set, else a release build if there is one (the suite
-/// is faster against it), else the debug binary cargo built for this test
-/// (`rusts3.exe` on Windows).
 fn rusts3_binary() -> PathBuf {
-    if let Ok(path) = std::env::var("RUSTS3_BIN") {
-        return PathBuf::from(path);
-    }
-    let release = repo_root().join("target").join("release").join(format!("rusts3{}", std::env::consts::EXE_SUFFIX));
-    if release.exists() {
-        return release;
-    }
-    PathBuf::from(env!("CARGO_BIN_EXE_rusts3"))
+    std::env::var_os("RUSTS3_BIN").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_rusts3")))
 }
 
 struct Server {
     child: Child,
     port: u16,
     ui_port: u16,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
     }
 }
 
@@ -73,22 +59,40 @@ impl Server {
         );
         let config_path = dir.path().join("config.yaml");
         std::fs::File::create(&config_path).and_then(|mut f| f.write_all(config.as_bytes())).expect("write config");
-        let child = Command::new(binary)
+        let child = Self::spawn(binary, &config_path);
+        let server = Server { child, port, ui_port, dir };
+        server.wait_until_listening();
+        server
+    }
+
+    fn spawn(binary: &Path, config_path: &Path) -> Child {
+        Command::new(binary)
             .args(["run", "-c"])
-            .arg(&config_path)
+            .arg(config_path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn rusts3");
-        let server = Server { child, port, ui_port, _dir: dir };
-        for port in [server.port, server.ui_port] {
+            .expect("spawn rusts3")
+    }
+
+    fn wait_until_listening(&self) {
+        for port in [self.port, self.ui_port] {
             let deadline = Instant::now() + Duration::from_secs(30);
             while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
                 assert!(Instant::now() < deadline, "rusts3 did not listen on {port}");
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        server
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn restart(&mut self, binary: &Path) {
+        self.child = Self::spawn(binary, &self.dir.path().join("config.yaml"));
+        self.wait_until_listening();
     }
 
     fn endpoint(&self) -> String {
@@ -171,18 +175,32 @@ impl Server {
         Ok(view["id"].as_str().expect("link id").to_string())
     }
 
-    async fn link_status(&self, id: &str) -> serde_json::Value {
-        let (http, cookie) = self.login().await;
+    async fn console_get(&self, http: &reqwest::Client, cookie: &str, path: &str) -> serde_json::Value {
         let text = http
-            .get(format!("{}/api/replication/{id}", self.console()))
-            .header("cookie", &cookie)
+            .get(format!("{}{path}", self.console()))
+            .header("cookie", cookie)
             .send()
             .await
-            .expect("link view")
+            .expect("console response")
+            .error_for_status()
+            .unwrap_or_else(|err| panic!("GET {path}: {err}"))
             .text()
             .await
             .unwrap_or_default();
-        serde_json::from_str::<serde_json::Value>(&text).expect("link view json")["status"].clone()
+        serde_json::from_str(&text).unwrap_or_else(|err| panic!("GET {path} returned invalid JSON: {err}"))
+    }
+
+    async fn link_action(&self, http: &reqwest::Client, cookie: &str, id: &str, action: &str) {
+        let response = http
+            .post(format!("{}/api/replication/{id}/action", self.console()))
+            .header("cookie", cookie)
+            .header("content-type", "application/json")
+            .body(serde_json::json!({"action": action}).to_string())
+            .send()
+            .await
+            .expect("send console link action");
+        let status = response.status();
+        assert!(status.is_success(), "{action}: {status} {}", response.text().await.unwrap_or_default());
     }
 }
 
@@ -196,22 +214,25 @@ async fn versions(s3: &Client, bucket: &str) -> BTreeSet<(String, String, bool, 
         let page = s3
             .list_object_versions()
             .bucket(bucket)
+            .max_keys(37)
             .set_key_marker(key_marker.clone())
             .set_version_id_marker(version_marker.clone())
             .send()
             .await
             .expect("ListObjectVersions");
         for v in page.versions() {
-            out.insert((v.key().unwrap_or("").to_string(), v.version_id().unwrap_or("").to_string(), v.is_latest().unwrap_or(false), false));
+            assert!(out.insert((v.key().expect("object key").to_string(), v.version_id().expect("object version id").to_string(), v.is_latest().expect("object IsLatest"), false)));
         }
         for m in page.delete_markers() {
-            out.insert((m.key().unwrap_or("").to_string(), m.version_id().unwrap_or("").to_string(), m.is_latest().unwrap_or(false), true));
+            assert!(out.insert((m.key().expect("marker key").to_string(), m.version_id().expect("marker version id").to_string(), m.is_latest().expect("marker IsLatest"), true)));
         }
         if !page.is_truncated().unwrap_or(false) {
             return out;
         }
-        key_marker = page.next_key_marker().map(str::to_string);
-        version_marker = page.next_version_id_marker().map(str::to_string);
+        let next_key = Some(page.next_key_marker().expect("truncated page has a key marker").to_string());
+        let next_version = page.next_version_id_marker().map(str::to_string);
+        assert_ne!((&key_marker, &version_marker), (&next_key, &next_version), "pagination did not advance");
+        (key_marker, version_marker) = (next_key, next_version);
     }
 }
 
@@ -324,7 +345,12 @@ async fn versions_and_tags_through_the_aws_sdk() {
     let del = s3.delete_object().bucket(bucket).key("k").send().await.expect("DeleteObject");
     assert_eq!(del.delete_marker(), Some(true));
     let marker = del.version_id().expect("the marker's id").to_string();
-    assert!(s3.get_object().bucket(bucket).key("k").send().await.is_err());
+    for (version_id, status) in [(None, 404), (Some(marker.clone()), 405)] {
+        let err = s3.get_object().bucket(bucket).key("k").set_version_id(version_id).send().await.unwrap_err();
+        let response = err.raw_response().expect("delete marker HTTP response");
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.headers().get("x-amz-delete-marker"), Some("true"));
+    }
     assert_eq!(body_of(&s3, bucket, "k", Some(&ids[2])).await, "v3");
     let listed = versions(&s3, bucket).await;
     assert!(listed.contains(&("k".to_string(), marker.clone(), true, true)));
@@ -352,7 +378,8 @@ async fn versions_and_tags_through_the_aws_sdk() {
     assert!(gone.errors().is_empty());
     let listed = versions(&s3, bucket).await;
     assert!(!listed.iter().any(|v| v.0 == "k" && (v.1 == ids[0] || v.1 == "null")));
-    assert!(s3.get_object().bucket(bucket).key("k").version_id(&ids[0]).send().await.is_err(), "NoSuchVersion");
+    let err = s3.get_object().bucket(bucket).key("k").version_id(&ids[0]).send().await.unwrap_err();
+    assert_eq!(err.as_service_error().and_then(|err| err.code()), Some("NoSuchVersion"));
 
     // Suspended: writes are the null version again, history stays.
     s3.put_bucket_versioning()
@@ -429,7 +456,9 @@ async fn replication_keeps_versions_and_tags_in_sync_through_the_aws_sdk() {
     sb.delete_object().bucket(bucket).key("k").version_id(&marker).send().await.unwrap();
     eventually(30, "undeleted on a", || async { sa.get_object().bucket(bucket).key("k").send().await.is_ok() && versions(&sa, bucket).await == versions(&sb, bucket).await }).await;
     assert_eq!(body_of(&sa, bucket, "k", None).await, "a6");
-    let status = b.link_status(&link).await;
+    let (http, cookie) = b.login().await;
+    let view = b.console_get(&http, &cookie, &format!("/api/replication/{link}")).await;
+    let status = &view["status"];
     assert_eq!(status["state"], "live", "{status}");
     assert!(status["last_error"].is_null(), "{status}");
 
@@ -449,4 +478,151 @@ async fn replication_keeps_versions_and_tags_in_sync_through_the_aws_sdk() {
         sb.get_bucket_versioning().bucket("sdk-settings").send().await.unwrap().status() == Some(&BucketVersioningStatus::Enabled)
     })
     .await;
+}
+
+async fn put_version(s3: &Client, bucket: &str, key: &str, body: String) -> String {
+    s3.put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from(body.into_bytes()))
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("PutObject {key}: {err:?}"))
+        .version_id()
+        .expect("version id")
+        .to_owned()
+}
+
+async fn seed_site(s3: &Client, bucket: &str, site: char) {
+    stream::iter(0..100)
+        .map(|i| async move {
+            let key = format!("{site}/{i:03}");
+            put_version(s3, bucket, &key, key.clone()).await;
+        })
+        .buffer_unordered(12)
+        .collect::<()>()
+        .await;
+}
+
+#[tokio::test]
+async fn console_merge_recovers_from_pause_and_peer_restart() {
+    let binary = rusts3_binary();
+    let mut a = Server::start(&binary, "chaos-a");
+    let b = Server::start(&binary, "chaos-b");
+    let (sa, sb) = (a.client().await, b.client().await);
+    let bucket = "console-chaos";
+    for s3 in [&sa, &sb] {
+        s3.create_bucket().bucket(bucket).send().await.unwrap();
+        s3.put_bucket_versioning()
+            .bucket(bucket)
+            .versioning_configuration(VersioningConfiguration::builder().status(BucketVersioningStatus::Enabled).build())
+            .send()
+            .await
+            .unwrap();
+    }
+
+    // Both directions must import a pre-existing history, over multiple pages.
+    tokio::join!(seed_site(&sa, bucket, 'a'), seed_site(&sb, bucket, 'b'));
+    let (mut expected, on_b) = tokio::join!(versions(&sa, bucket), versions(&sb, bucket));
+    assert_eq!((expected.len(), on_b.len()), (100, 100));
+    expected.extend(on_b);
+    let link = b.link(&a, bucket, "merge").await.expect("create Merge link in console");
+    let (http, cookie) = b.login().await;
+    let link_path = format!("/api/replication/{link}");
+    let list = b.console_get(&http, &cookie, "/api/replication").await;
+    assert_eq!(list["links"][0]["id"], link);
+    assert_eq!(list["links"][0]["mode"], "merge");
+    eventually(30, "initial merge in both directions", || async {
+        let view = b.console_get(&http, &cookie, &link_path).await;
+        let status = &view["status"];
+        let (va, vb) = tokio::join!(versions(&sa, bucket), versions(&sb, bucket));
+        va == expected && vb == expected && status["state"] == "live" && status["push"]["state"] == "live"
+    }).await;
+    assert_eq!(body_of(&sa, bucket, "b/099", None).await, "b/099");
+    assert_eq!(body_of(&sb, bucket, "a/099", None).await, "a/099");
+
+    // Diverge during a console pause: conflicting writes and a delete marker.
+    b.link_action(&http, &cookie, &link, "pause").await;
+    let a_id = put_version(&sa, bucket, "conflict", "written on a".into()).await;
+    let b_id = put_version(&sb, bucket, "conflict", "written on b".into()).await;
+    let marker = sa.delete_object().bucket(bucket).key("a/000").send().await.unwrap();
+    assert_eq!(marker.delete_marker(), Some(true));
+    let marker = marker.version_id().expect("delete marker id").to_owned();
+    assert_eq!(b.console_get(&http, &cookie, &link_path).await["status"]["state"], "paused");
+    assert_eq!(body_of(&sa, bucket, "conflict", None).await, "written on a");
+    assert_eq!(body_of(&sb, bucket, "conflict", None).await, "written on b");
+    assert_eq!(body_of(&sb, bucket, "a/000", None).await, "a/000");
+
+    let (winner, latest_body) = if a_id > b_id { (&a_id, "written on a") } else { (&b_id, "written on b") };
+    for id in [&a_id, &b_id] {
+        expected.insert(("conflict".into(), id.clone(), id == winner, false));
+    }
+    let hidden = expected.iter().find(|v| v.0 == "a/000").cloned().unwrap();
+    expected.remove(&hidden);
+    expected.insert((hidden.0.clone(), hidden.1.clone(), false, false));
+    expected.insert(("a/000".into(), marker.clone(), true, true));
+    b.link_action(&http, &cookie, &link, "resume").await;
+    eventually(30, "paused histories and marker converge", || async {
+        let (va, vb) = tokio::join!(versions(&sa, bucket), versions(&sb, bucket));
+        va == expected && vb == expected
+    }).await;
+    for s3 in [&sa, &sb] {
+        assert_eq!(body_of(s3, bucket, "conflict", None).await, latest_body);
+        assert_eq!(body_of(s3, bucket, "conflict", Some(&a_id)).await, "written on a");
+        assert_eq!(body_of(s3, bucket, "conflict", Some(&b_id)).await, "written on b");
+    }
+
+    let panel_path = format!("/api/object/versions?bucket={bucket}&key=a%2F000");
+    let panel = b.console_get(&http, &cookie, &panel_path).await;
+    let rows = panel["versions"].as_array().expect("console versions");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["version_id"], marker);
+    assert_eq!(rows[0]["is_current"], true);
+    assert_eq!(rows[0]["delete_marker"], true);
+    assert_eq!(rows[1]["version_id"], hidden.1);
+    assert_eq!(rows[1]["is_current"], false);
+
+    // Lose the peer, keep writing on B, then restart it with the same data.
+    a.stop();
+    let offline = put_version(&sb, bucket, "offline", "written during outage".into()).await;
+    http.delete(format!(
+        "{}/api/object?bucket={bucket}&key=a%2F000&version_id={}",
+        b.console(),
+        urlencoding::encode(&marker)
+    ))
+    .header("cookie", &cookie)
+    .send()
+    .await
+    .expect("delete marker via console")
+    .error_for_status()
+    .expect("console removed the marker");
+    eventually(20, "console reports a peer outage", || async {
+        let view = b.console_get(&http, &cookie, &link_path).await;
+        let status = &view["status"];
+        status["state"] == "error" || status["push"]["state"] == "error"
+    }).await;
+    a.restart(&binary);
+    expected.insert(("offline".into(), offline, true, false));
+    expected.remove(&("a/000".into(), marker, true, true));
+    expected.remove(&(hidden.0.clone(), hidden.1.clone(), false, false));
+    expected.insert(hidden);
+    eventually(45, "peer recovery catches up from its checkpoints", || async {
+        let view = b.console_get(&http, &cookie, &link_path).await;
+        let status = &view["status"];
+        let (va, vb) = tokio::join!(versions(&sa, bucket), versions(&sb, bucket));
+        va == expected && vb == expected && status["state"] == "live" && status["push"]["state"] == "live"
+    }).await;
+    assert_eq!(body_of(&sa, bucket, "offline", None).await, "written during outage");
+    assert_eq!(body_of(&sa, bucket, "a/000", None).await, "a/000");
+
+    let before = b.console_get(&http, &cookie, &link_path).await["status"]["running_since_ms"].as_i64().unwrap();
+    b.link_action(&http, &cookie, &link, "resnapshot").await;
+    eventually(30, "console re-snapshot preserves the converged history", || async {
+        let view = b.console_get(&http, &cookie, &link_path).await;
+        let status = &view["status"];
+        let (va, vb) = tokio::join!(versions(&sa, bucket), versions(&sb, bucket));
+        va == expected && vb == expected
+            && status["running_since_ms"].as_i64().is_some_and(|since| since > before)
+            && status["state"] == "live" && status["push"]["state"] == "live"
+    }).await;
 }

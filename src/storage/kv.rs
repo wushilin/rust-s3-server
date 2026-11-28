@@ -587,7 +587,8 @@ impl Db {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        Ok(table.get(key.as_ref())?.map(|v| v.value().to_vec()))
+        let value = table.get(key.as_ref())?.map(|v| v.value().to_vec());
+        Ok(value)
     }
 
     pub fn iterator_cf<'a>(&'a self, cf: &impl AsColumnFamilyRef, mode: IteratorMode) -> DbIterator<'a> {
@@ -691,7 +692,7 @@ impl Db {
                 Op::DeleteRange(cf, from, to) => {
                     if from < to {
                         txn.open_table(table(&cf))?
-                            .retain_in::<&[u8], _>(from.as_slice()..to.as_slice(), |_, _| false)?;
+                            .retain_in(from.as_slice()..to.as_slice(), |_, _| false)?;
                     }
                 }
             }
@@ -745,10 +746,10 @@ impl<'a> Snapshot<'a> {
             return Ok(DbIterator::empty());
         };
         let (range, reverse) = match mode {
-            IteratorMode::Start => (table.range::<&[u8]>(..)?, false),
-            IteratorMode::End => (table.range::<&[u8]>(..)?, true),
-            IteratorMode::From(key, Direction::Forward) => (table.range::<&[u8]>(key..)?, false),
-            IteratorMode::From(key, Direction::Reverse) => (table.range::<&[u8]>(..=key)?, true),
+            IteratorMode::Start => (table.range_owned(..)?, false),
+            IteratorMode::End => (table.range_owned(..)?, true),
+            IteratorMode::From(key, Direction::Forward) => (table.range_owned(key..)?, false),
+            IteratorMode::From(key, Direction::Reverse) => (table.range_owned(..=key)?, true),
         };
         Ok(DbIterator { range: Some(range), reverse, error: None, _db: PhantomData })
     }
@@ -765,12 +766,12 @@ impl<'a> Snapshot<'a> {
     }
 }
 
-type Range = redb::Range<'static, &'static [u8], &'static [u8]>;
+type Range = redb::OwnedRange<&'static [u8], &'static [u8]>;
 type KvPair = (Box<[u8]>, Box<[u8]>);
 
 fn owned(
     item: std::result::Result<
-        (redb::AccessGuard<'static, &'static [u8]>, redb::AccessGuard<'static, &'static [u8]>),
+        (redb::OwnedAccessGuard<&'static [u8]>, redb::OwnedAccessGuard<&'static [u8]>),
         redb::StorageError,
     >,
 ) -> Result<KvPair> {
@@ -850,10 +851,10 @@ impl<'a> DBRawIterator<'a> {
         self.forward = None;
         let range = self.with_table(|table| {
             let range = match &lower {
-                Bound::Unbounded => table.range::<&[u8]>(..)?,
-                Bound::Included(k) => table.range::<&[u8]>(k.as_slice()..)?,
+                Bound::Unbounded => table.range_owned(..)?,
+                Bound::Included(k) => table.range_owned(k.as_slice()..)?,
                 Bound::Excluded(k) => {
-                    table.range::<&[u8]>((Bound::Excluded(k.as_slice()), Bound::Unbounded))?
+                    table.range_owned((Bound::Excluded(k.as_slice()), Bound::Unbounded))?
                 }
             };
             Ok(range)
@@ -888,7 +889,7 @@ impl<'a> DBRawIterator<'a> {
     pub fn seek_to_last(&mut self) {
         self.forward = None;
         self.current = self
-            .with_table(|table| table.range::<&[u8]>(..)?.next_back().map(owned).transpose())
+            .with_table(|table| table.range_owned(..)?.next_back().map(owned).transpose())
             .flatten();
     }
 
@@ -910,7 +911,7 @@ impl<'a> DBRawIterator<'a> {
         };
         self.forward = None;
         self.current = self
-            .with_table(|table| table.range::<&[u8]>(..&*key)?.next_back().map(owned).transpose())
+            .with_table(|table| table.range_owned(..&*key)?.next_back().map(owned).transpose())
             .flatten();
     }
 

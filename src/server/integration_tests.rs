@@ -1448,6 +1448,7 @@
             ("DELETE", "replication"),
             ("PUT", "policy"),
             ("PUT", "object-lock"),
+            ("GET", "object-lock"),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let app = seed_bucket(&tmp, "sub-bucket", &[]).await;
@@ -1488,6 +1489,49 @@
                 "{method} ?{subresource} must not delete the bucket"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn object_lock_subresources_leave_objects_and_versions_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = seed_bucket(&tmp, "lock-bucket", &["key".into()]).await;
+        let enable = app
+            .clone()
+            .oneshot(Request::put("/lock-bucket?versioning")
+                .body(Body::from("<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"))
+                .unwrap())
+            .await
+            .unwrap();
+        assert_eq!(enable.status(), StatusCode::OK);
+        let put = app
+            .clone()
+            .oneshot(Request::put("/lock-bucket/key").body(Body::from("current")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let versions = get_body(&app, "/lock-bucket?versions").await;
+        assert_eq!(extract_all_xml_tags(&versions, "VersionId").len(), 2);
+
+        for subresource in ["legal-hold", "retention"] {
+            for version in ["", "&versionId=null"] {
+                let uri = format!("/lock-bucket/key?{subresource}{version}");
+                for method in ["GET", "PUT", "DELETE"] {
+                    let body = if method == "PUT" { Body::from("<Status>ON</Status>") } else { Body::empty() };
+                    let response = app
+                        .clone()
+                        .oneshot(Request::builder().method(method).uri(&uri).body(body).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{method} {uri}");
+                    let body = body_text(response).await;
+                    assert_eq!(extract_xml_tag(&body, "Code"), Some("NotImplemented"), "{method} {uri}");
+                }
+            }
+        }
+
+        assert_eq!(get_body(&app, "/lock-bucket/key").await, "current");
+        assert_eq!(get_body(&app, "/lock-bucket/key?versionId=null").await, "data");
+        assert_eq!(get_body(&app, "/lock-bucket?versions").await, versions);
     }
 
     #[tokio::test]

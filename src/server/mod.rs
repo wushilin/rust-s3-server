@@ -1841,6 +1841,16 @@ async fn object_route(
         ctx.method,
         ctx.resource()
     );
+    // A legal-hold or retention request must never read, overwrite, or delete
+    // the object itself.
+    if ctx.query.contains_key("legal-hold") || ctx.query.contains_key("retention") {
+        return s3_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            "Object Lock is not supported",
+            &ctx.resource(),
+        );
+    }
     // Resolve the verb once, then hand the whole context to exactly one
     // self-contained handler module.
     let has_upload_id = ctx.query.contains_key("uploadId");
@@ -2393,6 +2403,7 @@ fn known_unimplemented_bucket_query(query: &HashMap<String, String>) -> bool {
         "cors",
         "website",
         "lifecycle",
+        "object-lock",
         "policy",
         "acl",
         "tagging",
