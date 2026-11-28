@@ -177,7 +177,7 @@ As of 2026-11-22, release 0.9.0.
 | Area | State |
 |---|---|
 | Core S3 API | Buckets, objects, listings v1/v2, multipart, copy, conditional reads and writes (`If-Match`, `If-None-Match`), presigned URLs, browser POST, path and virtual-hosted style, SigV4/SigV2, `aws-chunked`. |
-| Object versioning | `PutBucketVersioning` (enabled/suspended), version ids on writes, `GET`/`HEAD`/`DELETE ?versionId`, delete markers, `ListObjectVersions` with delimiter and both markers, `DeleteObjects` by version id, `CopyObject` from a version. S3's suspended-mode and marker-stacking rules. |
+| Object versioning | Versioning-enabled buckets keep multiple versions of each key. Read, copy or permanently delete a specific version by ID. `ListObjectVersions` includes delete markers and supports delimiters and both pagination markers. Suspension preserves history and replaces only the `null` version on writes. |
 | Object tagging | `x-amz-tagging` on PUT, copy (`x-amz-tagging-directive`) and multipart create; `GET`/`PUT`/`DELETE ?tagging` per version; `x-amz-tagging-count`. |
 | Bucket CORS | Rules via `?cors` and the console; enforced on preflight and actual requests. |
 | IAM | Users, groups, API keys, AWS-style policies with conditions, a policy builder; actions for every operation above, including `s3:ReplicateWrite` for replicated writes. |
@@ -185,12 +185,14 @@ As of 2026-11-22, release 0.9.0.
 | Replication | Mirror (one-way, read-only replica) and merge (two-way) links between sites; last-writer-wins by stamp; every version, marker, removal and tag change on versioning-enabled buckets; bucket settings (versioning, CORS) adopted by the newer change; chains of sites; restore of lost objects from a peer. |
 | Storage | redb metadata databases with group commit; layouts 1, 2 and 3 read, 3 written; explicit, gated, resumable upgrades started from the console; index rebuild from the tree alone (versions, markers and tags included); health scan with repair; `full` and `relaxed` durability; `rusts3-migrate` for data from 0.3.0 – 0.8.x. |
 | Bucket directory | Token-only `GET /_rs3/buckets[/{name}]` for DNS servers and certificate issuers. |
-| Console | Object browser, uploads, versions panel, bucket settings (versioning, CORS, keep-CORS-local, read-only, layout upgrade), IAM, webhooks, replication links with live status, tasks, stats, health scan. |
+| Console | Object browser, uploads, a versions panel with per-version download and deletion, bucket settings (versioning, CORS, keep-CORS-local, read-only, layout upgrade), IAM, webhooks, replication links with separate pull and push status for Merge mode, tasks, stats, health scan. |
 | `rs3` client | mc-compatible command line: aliases, ls, cp, mirror, find, share, and `rs3 watch` to follow a bucket's changelog. |
 
 **Not implemented**
 
-- Object lock, retention and legal hold; MFA delete.
+- Object Lock, retention, legal hold and MFA delete. The Object Lock
+  subresources (`?object-lock` on a bucket, `?legal-hold` and
+  `?retention` on an object) return `501 NotImplemented`.
 - Lifecycle rules, including expiry of noncurrent versions: versions
   accumulate until deleted.
 - Bucket policies via the S3 API (console IAM policies instead), ACLs,
@@ -204,17 +206,17 @@ As of 2026-11-22, release 0.9.0.
 - MinIO admin APIs, Snowball archive extraction, TLS termination (use a
   reverse proxy).
 
-**How it is tested** (`cargo test`, with a built `rusts3` for the two
-integration suites)
+**How it is tested** (`cargo test`, with the option to set `RUSTS3_BIN` for
+the AWS SDK suite)
 
 | Suite | What it checks | Last result |
 |---|---|---|
-| Unit and integration tests (in-process) | Storage commit paths and crash points, layout upgrades from every supported layout (interrupted and resumed), versioning and tagging semantics, the version-removal matrix, IAM, webhooks, replication between two and three sites, group commit and the changelog durability watermark | 625 pass, 2 ignored |
-| Migration tool (`migrate/`) | Round trip, idempotence, interrupted commit, conflicting copies, lock held by a server, version bounds | 8 pass; plus real-data round trips with the 0.7.0 and 0.8.0 binaries |
+| Unit and integration tests (in-process) | Storage commit paths and crash points, layout upgrades from every supported layout (interrupted and resumed), versioning and tagging semantics, the version-removal matrix, IAM, webhooks, replication between two and three sites, group commit and the changelog durability watermark | 626 pass, 2 ignored |
+| Migration tool (`migrate/`) | Round trip, idempotence, interrupted commit, conflicting copies, lock held by a server, version bounds | 10 pass. Real-data round trips also ran with the 0.7.0 and 0.8.0 binaries. |
 | Protocol conformance (`src/server/spec_tests.rs`) | Every header, parameter and event field of [the replication spec](docs/spec-replication.md) and [the webhook spec](docs/spec-webhooks.md), over SigV4 | all pass |
 | AWS golden replay (`tests/aws_compat.rs`) | 39 operations compared with a recording of what Amazon S3 returned | pass, with the listed accepted divergences |
-| AWS SDK for Rust (`tests/sdk_compat.rs`) | Versioning, tagging, copies and bulk deletes by version id, and two linked sites converging, as the official SDK sees them | 2 pass |
-| MinIO Mint `versioning` suite (built natively, see `test_report.md`) | 13 versioning and tagging tests | 13 pass; the object lock tests cannot run |
+| AWS SDK for Rust (`tests/sdk_compat.rs`) | Versioning, tagging, copies and bulk deletes by version id. A console API test seeds 100 objects per site and checks convergence after conflicts, pause and resume, a peer outage and restart, and a re-snapshot. | 3 pass |
+| MinIO Mint `versioning` suite | Version history, delete markers, listings, per-version tagging | All 13 versioning and tagging cases pass. Mint marks the suite failed after its Object Lock legal-hold test panics. |
 
 A 0.8 and a 0.9 site replicating both ways (merge links owned by each) were
 checked to converge to identical contents and version histories.
@@ -223,27 +225,16 @@ checked to converge to identical contents and version histories.
 
 ### MinIO Mint
 
-The latest MinIO Mint core run exercised all 15 suites: **362 passes out of 417
-checks**, 25 failures, 30 not applicable. Core bucket/object CRUD, ranged reads,
-ListObjects v1/v2, multipart, copy/compose, presigned GET/PUT, browser POST,
-health checks, and metrics passed broadly across clients. Unimplemented features
-now report `NotImplemented` instead of being silently accepted, which is why the
-not-applicable count is higher and the failure count lower than in earlier runs.
+The 2026-11-28 Mint `full` run exercised all 15 suites against the release build
+with redb 5.0.0 and the pre-upgrade build with redb 3.1.3. Both builds recorded
+**513 passes, 42 failures, and 39 not applicable** in the parseable log entries.
+The suite outcomes and recorded case outcomes matched across both builds.
 
-| Client/suite | Result |
-|---|---|
-| `s3cmd` | 8 pass, 0 fail |
-| AWS SDK for Ruby | 13 pass, 0 fail |
-| Health checks | 6 pass, 0 fail |
-| AWS CLI | 16 pass, 0 fail |
-| MinIO Client (`mc`) | 26 pass, 1 feature-gap failure |
-| MinIO JavaScript | 234 pass, 3 feature-gap failures |
-
-The dated [MinIO Mint compatibility report](test_report.md) is the source of
-truth — the summary above is not a claim of complete S3 or MinIO compatibility.
-Its `versioning` suite (versions, delete markers, listings, per-version
-tagging) passes in full as of 2026-10-15; the object lock tests it also
-contains cannot run without object lock.
+All 13 versioning and tagging cases passed on both builds and again when the
+versioning suite was rerun after the Object Lock routing fix. The Mint client
+still panics in its legal-hold test after the server rejects the unsupported
+operation. Earlier `core` results and the versioning case breakdown are in the
+[MinIO Mint compatibility report](test_report.md).
 
 `tests/sdk_compat.rs` additionally drives the official AWS SDK for Rust
 against freshly started servers: versioning, tagging, copies and bulk
@@ -635,8 +626,7 @@ distribution.
 
 ## Upgrading from 0.8: RocksDB → redb
 
-Full release notes: [docs/releases/0.9.0.md](docs/releases/0.9.0.md),
-[0.9.1](docs/releases/0.9.1.md).
+See the [changelog](CHANGELOG.md) and the [0.9.2 release notes](docs/releases/0.9.2.md).
 
 Up to 0.8 the metadata databases were RocksDB, a C++ library. From 0.9 they
 are [redb](https://github.com/cberner/redb), written in Rust, and the server
@@ -744,6 +734,10 @@ Buckets can keep every version of every object, with S3's semantics:
 - `GET /{bucket}?versions` lists everything, newest first per key, with
   `DeleteMarker` entries and `IsLatest`, paginated by `key-marker` and
   `version-id-marker`.
+
+An explicit GET of a delete-marker version returns HTTP 405 and
+`x-amz-delete-marker: true`. The response currently omits the
+`Last-Modified` header that Amazon S3 includes.
 
 A version id is the version's stamp (`§2.2` of the replication spec) in a
 zero-padded, sortable form, so it is the same on every site that holds the

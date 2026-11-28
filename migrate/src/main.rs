@@ -58,7 +58,7 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use redb::{ReadableDatabase, ReadableTableMetadata, TableDefinition, TableHandle};
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle};
 use rocksdb::{ColumnFamilyDescriptor, IteratorMode, MergeOperands, Options, WriteBatch, WriteOptions, DB};
 
 /// The databases at the root of a data directory.
@@ -413,7 +413,7 @@ fn verify(rocks: &DB, families: &[String], redb: &redb::Database) -> Result<u64>
             Err(err) => return Err(err.into()),
         };
         compared.insert(name.clone());
-        let mut b = t.range::<&[u8]>(..)?;
+        let mut b = t.iter()?;
         loop {
             match (a.next(), b.next()) {
                 (None, None) => break,
@@ -504,7 +504,7 @@ fn redb_to_rocks(src: &Path, dst: &Path) -> Result<u64> {
             };
             let cf = rocks.cf_handle(name).ok_or_else(|| Error(format!("missing family {name}")))?;
             let mut batch = WriteBatch::default();
-            for row in t.range::<&[u8]>(..)? {
+            for row in t.iter()? {
                 let (k, v) = row?;
                 batch.put_cf(cf, k.value(), v.value());
                 if batch.len() >= BATCH_ROWS {
